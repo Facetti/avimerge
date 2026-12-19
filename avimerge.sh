@@ -2,7 +2,7 @@
 #
 # avimerge.sh - AVI-Teile mit ffmpeg (concat demuxer) zusammenfuegen
 #
-# Aufruf: avimerge.sh [-c] [-d] [-o ausgabe] teil1.avi teil2.avi ...
+# Aufruf: avimerge.sh [-c] [-d] [-p] [-o ausgabe] teil1.avi teil2.avi ...
 #
 
 # Falls versehentlich mit sh/dash gestartet: mit bash neu starten
@@ -19,18 +19,28 @@ set -u
 
 usage() {
     cat <<EOF
-Aufruf: ${0##*/} [-c] [-d] [-o ausgabedatei] datei1 datei2 [datei3 ...]
+Aufruf: ${0##*/} [-c] [-d] [-p] [-o ausgabedatei] datei1 datei2 [datei3 ...]
 
   -o DATEI   Name der Ausgabedatei (optional)
   -c         Umwandeln in MP4 mit H.264-Video (AAC-Audio) statt nur
-             zusammenfuegen ohne Neukodierung
+             zusammenfuegen ohne Neukodierung. Die Parameter (Audio-
+             Bitrate, Samplerate, Kanaele, Video-Bitrate, Framerate,
+             Aufloesung) werden aus der ersten Datei bestimmt.
   -d         Originaldateien nach erfolgreichem Merge loeschen
+  -p         Nur die ffmpeg-Aufrufe anzeigen, nichts ausfuehren
   -h         Diese Hilfe
 
 Ohne -o wird der gemeinsame Anfang der Dateinamen als Vorschlag
 fuer die Ausgabedatei verwendet (editierbar).
 EOF
     exit "${1:-1}"
+}
+
+# Kommandozeile mit Shell-Quoting ausgeben
+print_cmd() {
+    printf '  '
+    printf '%q ' "$@"
+    printf '\n'
 }
 
 # gemeinsamen Praefix aller Argumente ermitteln
@@ -46,15 +56,113 @@ common_prefix() {
     printf '%s' "$prefix"
 }
 
+# ---------- Stream-Analyse (ffprobe) ----------
+
+# probe_val DATEI STREAM FELD  -> Wert oder leer ("N/A" wird zu leer)
+probe_val() {
+    local v
+    v="$(ffprobe -v error -select_streams "$2" \
+            -show_entries "stream=$3" -of default=nw=1:nk=1 "$1" 2>/dev/null \
+         | head -n 1)"
+    [[ "$v" == "N/A" ]] && v=""
+    printf '%s' "$v"
+}
+
+# probe_fmt DATEI FELD -> Container-Wert
+probe_fmt() {
+    local v
+    v="$(ffprobe -v error -show_entries "format=$2" \
+            -of default=nw=1:nk=1 "$1" 2>/dev/null | head -n 1)"
+    [[ "$v" == "N/A" ]] && v=""
+    printf '%s' "$v"
+}
+
+# CRF je nach Aufloesung (Hoehe)
+pick_crf() {
+    local h="${1:-0}"
+    if   (( h >= 1080 )); then echo 21
+    elif (( h >= 720  )); then echo 20
+    else                       echo 19
+    fi
+}
+
+# Parameter aus der ersten Datei bestimmen
+# setzt: HAS_AUDIO A_BR A_RATE A_CH V_BR V_FPS V_H V_PIX
+analyze_first() {
+    local f="$1" v
+    HAS_AUDIO=0 A_BR="" A_RATE="" A_CH="" V_BR="" V_FPS="" V_H="" V_PIX=""
+
+    if ! command -v ffprobe >/dev/null 2>&1; then
+        echo "Hinweis: ffprobe nicht gefunden - verwende Standardwerte." >&2
+        HAS_AUDIO=1
+        return
+    fi
+
+    # Audio
+    v="$(probe_val "$f" a:0 codec_name)"
+    if [[ -n "$v" ]]; then
+        HAS_AUDIO=1
+        A_BR="$(probe_val "$f" a:0 bit_rate)"
+        A_RATE="$(probe_val "$f" a:0 sample_rate)"
+        A_CH="$(probe_val "$f" a:0 channels)"
+    fi
+
+    # Video
+    V_BR="$(probe_val "$f" v:0 bit_rate)"
+    V_H="$(probe_val "$f" v:0 height)"
+    V_PIX="$(probe_val "$f" v:0 pix_fmt)"
+    V_FPS="$(probe_val "$f" v:0 avg_frame_rate)"
+    [[ "$V_FPS" == "0/0" ]] && V_FPS=""
+    [[ -z "$V_FPS" ]] && V_FPS="$(probe_val "$f" v:0 r_frame_rate)"
+    [[ "$V_FPS" == "0/0" ]] && V_FPS=""
+
+    # Fehlende Video-Bitrate: Gesamtbitrate minus Audio
+    if [[ -z "$V_BR" ]]; then
+        local total
+        total="$(probe_fmt "$f" bit_rate)"
+        if [[ "$total" =~ ^[0-9]+$ ]]; then
+            local a="${A_BR:-0}"
+            [[ "$a" =~ ^[0-9]+$ ]] || a=0
+            V_BR=$(( total - a ))
+            (( V_BR <= 0 )) && V_BR=""
+        fi
+    fi
+
+    # Fehlende Audio-Bitrate schaetzen
+    if (( HAS_AUDIO )) && [[ ! "$A_BR" =~ ^[0-9]+$ ]]; then
+        local ch="${A_CH:-2}"
+        [[ "$ch" =~ ^[0-9]+$ ]] || ch=2
+        A_BR=$(( ch * 64000 ))
+        (( A_BR < 96000 )) && A_BR=96000
+    fi
+}
+
+# Audio-Optionen fuer ffmpeg in Array AUDIO_OPTS schreiben
+build_audio_opts() {
+    AUDIO_OPTS=()
+    if (( ! HAS_AUDIO )); then
+        AUDIO_OPTS=(-an)
+        return
+    fi
+    local br="${A_BR:-192000}"
+    [[ "$br" =~ ^[0-9]+$ ]] || br=192000
+    AUDIO_OPTS=(-c:a aac -b:a "$(( (br + 500) / 1000 ))k")
+    [[ "$A_RATE" =~ ^[0-9]+$ ]] && AUDIO_OPTS+=(-ar "$A_RATE")
+    [[ "$A_CH"   =~ ^[0-9]+$ ]] && AUDIO_OPTS+=(-ac "$A_CH")
+}
+
 # ---------- Parameter ----------
 out=""
 delete=0
 convert=0
-while getopts ":o:cdh" opt; do
+show=0
+
+while getopts ":o:cdph" opt; do
     case "$opt" in
         o) out="$OPTARG" ;;
         c) convert=1 ;;
         d) delete=1 ;;
+        p) show=1 ;;
         h) usage 0 ;;
         :) echo "Option -$OPTARG benoetigt ein Argument." >&2; usage 1 ;;
         *) echo "Unbekannte Option: -$OPTARG" >&2; usage 1 ;;
@@ -227,44 +335,121 @@ for f in "${files[@]}"; do
     printf "file '%s'\n" "$abs" >> "$list"
 done
 
-echo
-if (( convert )); then
-    echo "Fuege ${#files[@]} Dateien zusammen und wandle um (H.264/AAC, MP4) -> $out"
-else
-    echo "Fuege ${#files[@]} Dateien zusammen -> $out"
-fi
-echo
+# ---------- Merge / Umwandlung ----------
+rc=0
 
 if (( convert )); then
-    if ffmpeg -f concat -safe 0 -i "$list" \
-        -vf 'format=nv12' \
-        -c:v h264_rkmpp -b:v 2M \
-        -c:a aac -b:a 192k \
-        -movflags +faststart \
-        -y "$out"
-    then
-        echo "RKMPP-Hardwareencoding erfolgreich: $out"
+    analyze_first "${files[0]}"
+    build_audio_opts
+
+    # Video-Bitrate fuer den Hardwareencoder (Standard 2M)
+    hw_br="2M"
+    if [[ "$V_BR" =~ ^[0-9]+$ ]]; then
+        hw_br="$(( (V_BR + 500) / 1000 ))k"
+    fi
+
+    # Framerate-Option
+    fps_opts=()
+    [[ -n "$V_FPS" ]] && fps_opts=(-r "$V_FPS")
+
+    crf="$(pick_crf "${V_H:-0}")"
+
+    use_hw=0
+    if ffmpeg -hide_banner -encoders 2>/dev/null | grep -q h264_rkmpp; then
+        use_hw=1
+    fi
+
+    hw_cmd=(ffmpeg -f concat -safe 0 -i "$list"
+            -vf 'format=nv12' "${fps_opts[@]}"
+            -c:v h264_rkmpp -b:v "$hw_br"
+            "${AUDIO_OPTS[@]}"
+            -movflags +faststart
+            -y "$out")
+
+    sw_cmd=(ffmpeg -f concat -safe 0 -i "$list"
+            "${fps_opts[@]}"
+            -c:v libx264 -preset medium -crf "$crf" -pix_fmt yuv420p
+            "${AUDIO_OPTS[@]}"
+            -movflags +faststart
+            -y "$out")
+
+    echo
+    echo "Erkannte Parameter der ersten Datei:"
+    echo "  Video: ${V_H:+${V_H}p }${V_FPS:+fps=$V_FPS }${V_PIX:+pix=$V_PIX }${V_BR:+bitrate=$((V_BR/1000))k}"
+    if (( HAS_AUDIO )); then
+        echo "  Audio: ${A_BR:+$((A_BR/1000))k }${A_RATE:+${A_RATE}Hz }${A_CH:+${A_CH}ch}"
     else
-        echo "RKMPP fehlgeschlagen; starte Softwareencoding mit libx264." >&2
-        rm -f "$out"
+        echo "  Audio: keine Tonspur"
+    fi
 
-        ffmpeg -f concat -safe 0 -i "$list" \
-            -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p \
-            -c:a aac -b:a 192k \
-            -movflags +faststart \
-            -y "$out" || {
-                echo "Auch das Softwareencoding ist fehlgeschlagen." >&2
-                exit 1
-            }
+    # ---- nur anzeigen (-p) ----
+    if (( show )); then
+        echo
+        echo "Concat-Liste ($list):"
+        sed 's/^/  /' "$list"
+        echo
+        if (( use_hw )); then
+            echo "Hardwareencoding (h264_rkmpp) - wird zuerst versucht:"
+            print_cmd "${hw_cmd[@]}"
+            echo
+            echo "Fallback bei Fehler (libx264):"
+        else
+            echo "h264_rkmpp nicht verfuegbar, verwendet wird libx264:"
+        fi
+        print_cmd "${sw_cmd[@]}"
+        echo
+        echo "(-p: nichts ausgefuehrt, nichts geloescht)"
+        exit 0
+    fi
+
+    echo
+    echo "Fuege ${#files[@]} Dateien zusammen und wandle um (H.264, MP4) -> $out"
+    echo
+
+    done_ok=0
+    if (( use_hw )); then
+        if "${hw_cmd[@]}"; then
+            echo "RKMPP-Hardwareencoding erfolgreich: $out"
+            done_ok=1
+        else
+            echo "RKMPP fehlgeschlagen; starte Softwareencoding mit libx264." >&2
+            rm -f "$out"
+        fi
+    fi
+
+    if (( ! done_ok )); then
+        "${sw_cmd[@]}"
+        rc=$?
+        if (( rc != 0 )); then
+            echo "Softwareencoding fehlgeschlagen (Fehler $rc)." >&2
+            exit "$rc"
+        fi
     fi
 else
-    ffmpeg -f concat -safe 0 -i "$list" -c copy -y "$out"
-fi
-rc=$?
+    copy_cmd=(ffmpeg -f concat -safe 0 -i "$list" -c copy -y "$out")
 
-if (( rc != 0 )); then
-    echo "ffmpeg ist mit Fehler $rc beendet worden." >&2
-    exit $rc
+    # ---- nur anzeigen (-p) ----
+    if (( show )); then
+        echo
+        echo "Concat-Liste ($list):"
+        sed 's/^/  /' "$list"
+        echo
+        echo "ffmpeg-Aufruf:"
+        print_cmd "${copy_cmd[@]}"
+        echo
+        echo "(-p: nichts ausgefuehrt, nichts geloescht)"
+        exit 0
+    fi
+
+    echo
+    echo "Fuege ${#files[@]} Dateien zusammen -> $out"
+    echo
+    "${copy_cmd[@]}"
+    rc=$?
+    if (( rc != 0 )); then
+        echo "ffmpeg ist mit Fehler $rc beendet worden." >&2
+        exit "$rc"
+    fi
 fi
 
 echo
@@ -295,4 +480,3 @@ if (( delete )); then
 fi
 
 exit 0
-
