@@ -236,11 +236,27 @@ fi
 echo
 
 if (( convert )); then
-    ffmpeg -f concat -safe 0 -i "$list" \
-        -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p \
+    if ffmpeg -f concat -safe 0 -i "$list" \
+        -vf 'format=nv12' \
+        -c:v h264_rkmpp -b:v 2M \
         -c:a aac -b:a 192k \
         -movflags +faststart \
         -y "$out"
+    then
+        echo "RKMPP-Hardwareencoding erfolgreich: $out"
+    else
+        echo "RKMPP fehlgeschlagen; starte Softwareencoding mit libx264." >&2
+        rm -f "$out"
+
+        ffmpeg -f concat -safe 0 -i "$list" \
+            -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p \
+            -c:a aac -b:a 192k \
+            -movflags +faststart \
+            -y "$out" || {
+                echo "Auch das Softwareencoding ist fehlgeschlagen." >&2
+                exit 1
+            }
+    fi
 else
     ffmpeg -f concat -safe 0 -i "$list" -c copy -y "$out"
 fi
